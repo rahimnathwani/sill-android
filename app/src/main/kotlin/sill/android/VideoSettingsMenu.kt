@@ -33,7 +33,7 @@ internal fun showVideoSettingsMenu(
                 isCheckable = true
                 isChecked = choice.value == current
                 setOnMenuItemClickListener {
-                    if (choice.value != current) change(setting, choice.value)
+                    change(setting, choice.value)
                     true
                 }
             }

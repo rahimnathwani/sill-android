@@ -33,6 +33,7 @@ import sill.protocol.Input
 import sill.protocol.Modifiers
 import sill.protocol.PointerAction
 import sill.protocol.ScrollPhase
+import sill.protocol.WindowFit
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -76,7 +77,10 @@ class StreamView(
     private var videoW = 16
     private var videoH = 10
     /** Local zoom: the picture's scale over the fitted size and its centre's offset, in px. */
-    private var zoom = 1f
+    private var manualZoom = 1f
+    private var textZoom = 1f
+    private var ignoreTextZoom = false
+    private val zoom: Float get() = if (ignoreTextZoom) manualZoom else max(manualZoom, textZoom)
     private var panX = 0f
     private var panY = 0f
     private var keyboardShown = false
@@ -184,7 +188,7 @@ class StreamView(
         if (w == videoW && h == videoH) return
         videoW = w; videoH = h
         surface.holder.setFixedSize(w, h)
-        resetZoom()
+        requestLayout()
     }
 
     fun showStatus(text: String?) {
@@ -238,9 +242,33 @@ class StreamView(
         if (zoom <= 1.001f) { panX = 0f; panY = 0f }
     }
 
-    fun resetZoom() {
-        zoom = 1f; panX = 0f; panY = 0f
-        fitButton.visibility = GONE
+    fun updateTextZoom(factor: Float, reapply: Boolean) {
+        val previous = zoom
+        textZoom = factor
+        if (reapply) ignoreTextZoom = false
+        if (zoom != previous) refreshZoomLayout()
+    }
+
+    fun resetZoomForSource() {
+        textZoom = 1f
+        ignoreTextZoom = false
+        centerPicture()
+    }
+
+    private fun resetZoom() {
+        ignoreTextZoom = true
+        centerPicture()
+    }
+
+    private fun centerPicture() {
+        manualZoom = 1f
+        panX = 0f
+        panY = 0f
+        refreshZoomLayout()
+    }
+
+    private fun refreshZoomLayout() {
+        fitButton.visibility = if (zoom > 1.01f) VISIBLE else GONE
         requestLayout()
     }
 
@@ -548,15 +576,15 @@ class StreamView(
                     if (abs(s - twoStartSpan) > slop || hypot(cx - twoLastCx, cy - twoLastCy) > 2) twoMoved = true
                     if (twoMoved) {
                         val before = videoRect()
-                        val newZoom = (twoStartZoom * s / max(twoStartSpan, 1f)).coerceIn(1f, 5f)
+                        val newZoom = (twoStartZoom * s / max(twoStartSpan, 1f)).coerceIn(1f, WindowFit.MAX_ZOOM)
                         // Keep the point under the fingers' centre where it was.
                         val fx = (twoLastCx - before.left) / before.width(); val fy = (twoLastCy - before.top) / before.height()
-                        zoom = newZoom
+                        if (newZoom < textZoom - 0.01f) ignoreTextZoom = true
+                        manualZoom = newZoom
                         val after = videoRect()
                         panX += (cx - (after.left + fx * after.width()))
                         panY += (cy - (after.top + fy * after.height()))
-                        fitButton.visibility = if (zoom > 1.01f) VISIBLE else GONE
-                        this@StreamView.requestLayout()
+                        refreshZoomLayout()
                     }
                     twoLastCx = cx; twoLastCy = cy
                 }

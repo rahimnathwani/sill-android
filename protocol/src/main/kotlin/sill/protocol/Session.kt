@@ -99,10 +99,10 @@ class Session(
         sendJson(Kind.HELLO, Payloads.hello(appVersion, build, deviceName))
     }
 
-    /** Starts the reader and the timers; call after [connect], with the first viewport. */
-    fun start(viewport: Map<String, Any?>) {
+    /** Starts the reader and the timers after [connect]. A viewport can follow once the source is known. */
+    fun start(viewport: Map<String, Any?>? = null) {
         if (ended.get()) return          // refused or closed already (the hello's write can end it)
-        sendJson(Kind.VIEWPORT, viewport)
+        if (viewport != null) this.viewport(viewport)
         lastReceived = System.nanoTime()
         Thread({ readLoop() }, "sill-reader").apply { isDaemon = true }.start()
         try {

@@ -81,8 +81,10 @@ class LiveHostTest {
             override fun onEnded(goodbye: Goodbye?, error: Throwable?) { endInfo.set("$goodbye $error"); ended.countDown() }
         })
         session.connect()
-        session.start(Payloads.viewport(800.0, 500.0, 60))
+        // A passive Android viewer starts receiving frames before reporting any window fit.
+        session.start()
         assertTrue(gotFrames.await(20, TimeUnit.SECONDS), "frames: ${frames.get()}, end: ${endInfo.get()}")
+        session.viewport(Payloads.viewport(800.0, 500.0, 60, scale = 1.25))
         val s = sets.get()
         val size = Hevc.spsSize(s.sps()!!)
         println("parameter sets: ${s.sets.size}, nal length ${s.nalLength}, size $size; frames ${frames.get()} (${keyframes.get()} key); rtt ${session.rttMs} ms")

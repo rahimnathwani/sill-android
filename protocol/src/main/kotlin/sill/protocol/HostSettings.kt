@@ -22,6 +22,9 @@ class HostSettings private constructor(private val state: Map<String, Any?>) {
         VideoSetting.ENCODING_SPEED, VideoSetting.VIRTUAL_DISPLAY -> values.bool(setting.key)
     }
 
+    fun needsChange(setting: VideoSetting, value: Any): Boolean =
+        get(setting)?.let { it != value } == true
+
     companion object {
         fun parse(state: Map<String, Any?>): HostSettings? =
             state.obj("settings")?.let { HostSettings(state) }
