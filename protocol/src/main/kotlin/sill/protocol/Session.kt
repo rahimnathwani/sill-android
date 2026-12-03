@@ -8,6 +8,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Where a session goes and how it is trusted. */
 data class Target(
@@ -32,7 +33,7 @@ interface SessionListener {
     fun onThumbnail(windowID: Long, jpeg: ByteArray) {}
     fun onAppIcon(bundleID: String, png: ByteArray) {}
     fun onAppList(apps: List<AppInfo>) {}
-    fun onHostSettings(state: Map<String, Any?>) {}
+    fun onHostSettings(state: HostSettings) {}
     /** Once, at the end. [goodbye] when the Mac said why; [error] for anything else. */
     fun onEnded(goodbye: Goodbye?, error: Throwable?) {}
 }
@@ -50,6 +51,10 @@ class Session(
     private val build: String,
     private val listener: SessionListener,
 ) {
+    private companion object {
+        val settingsTokens = AtomicLong()
+    }
+
     @Volatile var windowList: WindowList? = null
         private set
     @Volatile var rttMs: Int = -1
@@ -138,6 +143,12 @@ class Session(
 
     fun viewport(v: Map<String, Any?>) = sendJson(Kind.VIEWPORT, v)
 
+    fun changeSetting(setting: VideoSetting, value: Any): Long {
+        val token = settingsTokens.incrementAndGet()
+        sendJson(Kind.CHANGE_SETTINGS, Payloads.changeSetting(token, setting, value))
+        return token
+    }
+
     fun launchApp(bundleID: String) {
         lastPick = System.currentTimeMillis()
         sendJson(Kind.LAUNCH_APP, Payloads.launchApp(bundleID))
@@ -190,7 +201,7 @@ class Session(
                 val rtt = ((System.nanoTime() / 1e9 - sent) * 1000).toInt()
                 if (rtt in 0..60_000) synchronized(statsLock) { rtts.add(rtt); rttMs = rtt }
             }
-            Kind.HOST_SETTINGS -> Json.parseObject(m.payload)?.let { listener.onHostSettings(it) }
+            Kind.HOST_SETTINGS -> Json.parseObject(m.payload)?.let(HostSettings::parse)?.let(listener::onHostSettings)
             Kind.GOODBYE -> goodbye = Goodbye.parse(m.payload) ?: Goodbye("unknown", null, null, false)
             else -> {} // tick, cursor shape, Mac info, menus, pointer and kinds this build does not know
         }

@@ -55,6 +55,10 @@ class LiveHostTest {
         val gotFrames = CountDownLatch(30)
         val ended = CountDownLatch(1)
         val endInfo = AtomicReference<String>()
+        val initialSettings = AtomicReference<HostSettings>()
+        val answeredSettings = AtomicReference<HostSettings>()
+        val gotSettings = CountDownLatch(1)
+        val gotAnswer = CountDownLatch(1)
         val session = Session(Target(host, port, paired.fingerprint), identity, name, "0.1", "1", object : SessionListener {
             override fun onWindowList(list: WindowList) { lists.incrementAndGet(); println("window list: ${list.macName} ${list.windows.size} windows, active ${list.active}, host ${list.hostVersion}") }
             override fun onParameterSets(sets0: ParameterSets) { sets.set(sets0) }
@@ -64,6 +68,15 @@ class LiveHostTest {
                 assertNotNull(s, "a frame before parameter sets")
                 assertNotNull(Hevc.toAnnexB(payload, s.nalLength), "frame did not convert")
                 gotFrames.countDown()
+            }
+            override fun onHostSettings(state: HostSettings) {
+                if (state.answering == null) {
+                    initialSettings.set(state)
+                    gotSettings.countDown()
+                } else {
+                    answeredSettings.set(state)
+                    gotAnswer.countDown()
+                }
             }
             override fun onEnded(goodbye: Goodbye?, error: Throwable?) { endInfo.set("$goodbye $error"); ended.countDown() }
         })
@@ -75,6 +88,13 @@ class LiveHostTest {
         println("parameter sets: ${s.sets.size}, nal length ${s.nalLength}, size $size; frames ${frames.get()} (${keyframes.get()} key); rtt ${session.rttMs} ms")
         assertNotNull(size)
         assertTrue(keyframes.get() >= 1)
+
+        assertTrue(gotSettings.await(5, TimeUnit.SECONDS), "no video settings from host")
+        val quality = if (initialSettings.get()[VideoSetting.QUALITY] == 8_000_000L) 15_000_000L else 8_000_000L
+        val token = session.changeSetting(VideoSetting.QUALITY, quality)
+        assertTrue(gotAnswer.await(5, TimeUnit.SECONDS), "Mac did not answer the setting change")
+        assertEquals(token, answeredSettings.get().answering)
+        assertEquals(quality, answeredSettings.get()[VideoSetting.QUALITY])
 
         // Input, as a tap and a scroll; the test host counts it as in.dry.
         session.input(Input.pointer(PointerAction.MOVE, 0.5, 0.5))

@@ -138,6 +138,9 @@ object Payloads {
         return m
     }
 
+    fun changeSetting(token: Long, setting: VideoSetting, value: Any): Map<String, Any> =
+        linkedMapOf("token" to token, setting.key to value)
+
     fun clientStats(fps: Int, frameAgeMs: Int, rttMs: Int, device: String, frameAgeMaxMs: Int, rttMaxMs: Int) =
         linkedMapOf<String, Any?>("fps" to fps, "frameAgeMs" to frameAgeMs, "rttMs" to rttMs, "device" to device,
             "frameAgeMaxMs" to frameAgeMaxMs, "rttMaxMs" to rttMaxMs)
