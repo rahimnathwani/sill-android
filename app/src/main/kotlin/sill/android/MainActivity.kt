@@ -29,9 +29,11 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import sill.protocol.AppInfo
 import sill.protocol.Goodbye
+import sill.protocol.HostSettings
 import sill.protocol.PairLink
 import sill.protocol.PairResult
 import sill.protocol.PairedMac
@@ -45,6 +47,8 @@ import sill.protocol.SessionListener
 import sill.protocol.Source
 import sill.protocol.Target
 import sill.protocol.Tls
+import sill.protocol.VideoSetting
+import sill.protocol.WindowFit
 import sill.protocol.WindowList
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -68,11 +72,17 @@ class MainActivity : Activity() {
     // Stream screen.
     private var streamView: StreamView? = null
     private val decoder = VideoDecoder { w, h -> main.post { streamView?.setVideoSize(w, h) } }
+    private val streamPreferences by lazy { getSharedPreferences("sill", MODE_PRIVATE) }
+    private var textScale: Double? = 1.0
+    private var windowFit = WindowFit()
+    private var lastViewport: Map<String, Any?>? = null
 
     // The session and what it has said.
     @Volatile private var session: Session? = null
     private var current: Connection? = null
     private var windowList: WindowList? = null
+    private var hostSettings: HostSettings? = null
+    private var pendingSetting: SettingChange? = null
     private val thumbnails = ConcurrentHashMap<Long, ByteArray>()
     private val icons = ConcurrentHashMap<String, ByteArray>()
     @Volatile private var apps: List<AppInfo> = emptyList()
@@ -80,6 +90,7 @@ class MainActivity : Activity() {
 
     /** What the current or last session went to, for reconnecting. */
     private data class Connection(val target: Target, val name: String, val mac: PairedMac?)
+    private data class SettingChange(val token: Long, val setting: VideoSetting, val value: Any)
 
     private var reconnectAttempt = 0
     private var reconnectRunnable: Runnable? = null
@@ -587,8 +598,7 @@ class MainActivity : Activity() {
                     reconnectAttempt = 0
                     c.mac?.let { m -> if (m.lastHost != c.target.host || m.lastPort != c.target.port) { m.lastHost = c.target.host; m.lastPort = c.target.port; store.save(m) } }
                     showStream()
-                    // The first viewport once the stream screen has its size.
-                    whenLaidOut(streamView!!) { if (session === s) s.start(viewport()) }
+                    s.start()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "connect: $e")
@@ -604,33 +614,62 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun whenLaidOut(v: View, body: () -> Unit) {
-        if (v.width > 0 && v.height > 0 && !v.isLayoutRequested) { body(); return }
-        v.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(view: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
-                if (view.width == 0 || view.height == 0) return
-                view.removeOnLayoutChangeListener(this)
-                body()
-            }
-        })
-    }
-
-    private fun viewport(): Map<String, Any?> {
-        val (w, h) = streamView?.panelSizeDp() ?: (800.0 to 450.0)
+    private fun viewport(width: Double, height: Double, scale: Double?): Map<String, Any?> {
         @Suppress("DEPRECATION")
         val rate = (if (Build.VERSION.SDK_INT >= 30) display?.refreshRate else windowManager.defaultDisplay.refreshRate) ?: 60f
         val fps = when { rate >= 110 -> 120; rate >= 85 -> 90; else -> 60 }
-        return Payloads.viewport(w, h, fps)
+        return Payloads.viewport(width, height, fps, scale)
+    }
+
+    private fun updateViewport(reapplyTextZoom: Boolean = false) {
+        val view = streamView ?: return
+        val owner = session ?: return
+        val (width, height) = view.panelSizeDp()
+        if (width <= 0 || height <= 0) return
+        val scale = windowFit.viewportScale(textScale)
+        // Even a viewport without an explicit scale can resize a Sill virtual display.
+        if (windowFit.canSendViewport || lastViewport?.containsKey("scale") == true) {
+            val current = viewport(width, height, scale)
+            if (current != lastViewport) {
+                lastViewport = current
+                owner.viewport(current)
+            }
+        }
+        val activeWindow = windowList?.windows?.firstOrNull { it.id == windowFit.activeWindowId }
+        val zoom = WindowFit.fallbackZoom(width, height, activeWindow, scale)
+        view.updateTextZoom(zoom, reapplyTextZoom)
     }
 
     /** A session's events; its end counts only while it is still the current session. */
     private fun listenerFor(self: () -> Session) = object : SessionListener {
-        override fun onWindowList(list: WindowList) { main.post { windowList = list; refusedOnce = null } }
+        override fun onWindowList(list: WindowList) {
+            main.post {
+                if (session !== self()) return@post
+                if (windowList?.active != list.active) streamView?.resetZoomForSource()
+                windowList = list
+                windowFit.observe(list.active)
+                refusedOnce = null
+                updateStreamControls()
+                updateViewport()
+            }
+        }
         override fun onParameterSets(sets: ParameterSets) = decoder.onParameterSets(sets)
         override fun onFrame(payload: ByteArray, keyframe: Boolean, hostTimestamp: Double) = decoder.onFrame(payload, keyframe)
         override fun onThumbnail(windowID: Long, jpeg: ByteArray) { thumbnails[windowID] = jpeg }
         override fun onAppIcon(bundleID: String, png: ByteArray) { icons[bundleID] = png }
         override fun onAppList(apps: List<AppInfo>) { this@MainActivity.apps = apps }
+        override fun onHostSettings(state: HostSettings) {
+            main.post {
+                if (session !== self()) return@post
+                hostSettings = state
+                updateStreamControls()
+                val pending = pendingSetting
+                if (pending != null && pending.token == state.answering) {
+                    pendingSetting = null
+                    if (state[pending.setting] != pending.value) showNotice("The Mac kept its previous setting.")
+                }
+            }
+        }
         override fun onEnded(goodbye: Goodbye?, error: Throwable?) {
             main.post { if (session === self()) sessionEnded(goodbye, error) }
         }
@@ -740,22 +779,28 @@ class MainActivity : Activity() {
 
     private fun showStream() {
         if (streamView != null) return
-        val sv = StreamView(this, send = { e -> session?.input(e) }, onWindows = { pickWindow() }, onDisconnect = { confirmDisconnect() })
-        val prefs = getSharedPreferences("sill", MODE_PRIVATE)
-        sv.drawMode = prefs.getBoolean("drawMode", false)
-        sv.onDrawModeChange = { on -> prefs.edit().putBoolean("drawMode", on).apply() }
+        textScale = streamPreferences.getFloat("textScale", 1f).toDouble().takeIf { it > 0 }
+        val sv = StreamView(
+            this,
+            send = { session?.input(it) },
+            onWindows = ::pickWindow,
+            onTextSize = ::pickTextSize,
+            onSettings = ::showVideoSettings,
+            onDisconnect = ::confirmDisconnect,
+        )
+        sv.drawMode = streamPreferences.getBoolean("drawMode", false)
+        sv.onDrawModeChange = { on -> streamPreferences.edit().putBoolean("drawMode", on).apply() }
         sv.addSurfaceCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) { decoder.setSurface(holder.surface) }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
             override fun surfaceDestroyed(holder: SurfaceHolder) { decoder.setSurface(null) }
         })
-        var lastSize = 0 to 0
         sv.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             // A turn or a window resize: the Mac gets the new panel size.
-            val size = v.width to v.height
-            if (size != lastSize && v.width > 0) { lastSize = size; session?.viewport(viewport()) }
+            if (streamView === sv && v.width > 0 && v.height > 0) updateViewport()
         }
         streamView = sv
+        updateStreamControls()
         setContentView(sv)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.insetsController?.let {
@@ -765,12 +810,72 @@ class MainActivity : Activity() {
         sv.focusKeys()
     }
 
+    private fun updateStreamControls() {
+        streamView?.updateStreamControls(windowList?.active is Source.Window, hostSettings != null)
+    }
+
+    private fun pickTextSize() {
+        val owner = session ?: return
+        val window = windowList?.active as? Source.Window ?: return
+        val state = hostSettings
+        val staged = state?.onVirtualDisplay ?: (state?.get(VideoSetting.VIRTUAL_DISPLAY) == true)
+        val choices = mutableListOf(0.5, 0.75, 1.0, 1.25, 1.5)
+        if (!staged) choices.add(0, 0.0)
+        val labels = choices.map { scale ->
+            when (scale) {
+                0.0 -> "Original window size"
+                1.0 -> "Fit window · 100%"
+                else -> "${(scale * 100).toInt()}%"
+            }
+        }
+        val selected = textScale ?: if (staged) 1.0 else 0.0
+        AlertDialog.Builder(this).setTitle("Text size")
+            .setSingleChoiceItems(labels.toTypedArray(), choices.indexOf(selected)) { dialog, index ->
+                dialog.dismiss()
+                if (session !== owner || windowList?.active != window) return@setSingleChoiceItems
+                val next = choices[index].takeIf { it > 0 }
+                textScale = next
+                streamPreferences.edit().putFloat("textScale", next?.toFloat() ?: 0f).apply()
+                windowFit.select(window)
+                updateViewport(reapplyTextZoom = true)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showVideoSettings(anchor: View) {
+        val owner = session ?: return
+        val state = hostSettings ?: return
+        if (pendingSetting != null) {
+            showNotice("Waiting for the Mac to apply the previous setting.")
+            return
+        }
+        showVideoSettingsMenu(anchor, state) { setting, value ->
+            if (session !== owner || pendingSetting != null) return@showVideoSettingsMenu
+            if (hostSettings?.needsChange(setting, value) != true) return@showVideoSettingsMenu
+            val change = SettingChange(owner.changeSetting(setting, value), setting, value)
+            pendingSetting = change
+            main.postDelayed({
+                if (session === owner && pendingSetting === change) {
+                    pendingSetting = null
+                    showNotice("The Mac didn't confirm the setting.")
+                }
+            }, 4_000)
+        }
+    }
+
+    private fun showNotice(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
     private fun showConnect() {
         val sv = streamView ?: return
         streamView = null
         decoder.shutdown()
         thumbnails.clear()
         windowList = null
+        windowFit = WindowFit()
+        lastViewport = null
+        hostSettings = null
+        pendingSetting = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.insetsController?.show(WindowInsets.Type.systemBars())
         (sv.parent as? ViewGroup)?.removeView(sv)
@@ -783,10 +888,10 @@ class MainActivity : Activity() {
         val s = session ?: return
         val wl = windowList
         val items = ArrayList<Triple<String, String?, () -> Unit>>()
-        items.add(Triple("Desktop", null) { s.select(Source.Desktop) })
+        items.add(Triple("Desktop", null) { selectSource(s, Source.Desktop) })
         wl?.windows?.forEach { w ->
             val label = if (w.title.isBlank()) w.appName else "${w.appName} — ${w.title}"
-            items.add(Triple(label, w.bundleID) { s.select(Source.Window(w.id)) })
+            items.add(Triple(label, w.bundleID) { selectSource(s, Source.Window(w.id)) })
         }
         items.add(Triple("Open an app…", null) { pickApp() })
 
@@ -826,13 +931,25 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    private fun selectSource(owner: Session, source: Source) {
+        if (session !== owner) return
+        windowFit.select(source)
+        updateViewport()
+        owner.select(source)
+    }
+
     private fun pickApp() {
         val s = session ?: return
         val list = apps.sortedBy { it.name.lowercase() }
         if (list.isEmpty()) { AlertDialog.Builder(this).setMessage("The Mac hasn't sent its apps yet.").setPositiveButton("OK", null).show(); return }
         AlertDialog.Builder(this)
             .setTitle("Open an app")
-            .setItems(list.map { it.name }.toTypedArray()) { _, i -> s.launchApp(list[i].bundleID) }
+            .setItems(list.map { it.name }.toTypedArray()) { _, i ->
+                if (session !== s) return@setItems
+                windowFit.select(Source.None)
+                updateViewport()
+                s.launchApp(list[i].bundleID)
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }

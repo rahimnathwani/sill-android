@@ -13,6 +13,83 @@ class ProtocolTest {
     private val fpMac = Crypto.sha256("mac".toByteArray())
     private val fpDev = Crypto.sha256("dev".toByteArray())
 
+    @Test fun streamSettingsUseHostValuesAndSingleFieldChanges() {
+        val json = """{"settings":{"maxFPS":60,"captureScale":2,"bitrate":15000000,"prioritizeSpeed":false},
+            "answering":7,"virtualDisplayAvailable":true,"stream":{"onVirtualDisplay":false}}"""
+        val payload = assertNotNull(Json.parseObject(json.toByteArray()))
+        val state = assertNotNull(HostSettings.parse(payload))
+        assertEquals(2.0, state[VideoSetting.RESOLUTION])
+        assertEquals(15_000_000L, state[VideoSetting.QUALITY])
+        assertEquals(60L, state[VideoSetting.FRAME_RATE])
+        assertEquals(false, state[VideoSetting.ENCODING_SPEED])
+        assertNull(state[VideoSetting.VIRTUAL_DISPLAY])
+        assertEquals(7L, state.answering)
+        assertTrue(state.virtualDisplayAvailable)
+        assertEquals(false, state.onVirtualDisplay)
+        assertNull(HostSettings.parse(emptyMap()))
+        assertEquals(
+            mapOf<String, Any>("token" to 8L, "bitrate" to 25_000_000L),
+            Payloads.changeSetting(8, VideoSetting.QUALITY, 25_000_000L),
+        )
+    }
+
+    @Test fun viewportRequestsWindowFitAndCanRestoreIt() {
+        val fit = Payloads.viewport(390.0, 800.0, 60, scale = 1.25)
+        assertEquals(390.0, fit["width"])
+        assertEquals(800.0, fit["height"])
+        assertEquals(1.25, fit["scale"])
+        assertFalse(Payloads.viewport(390.0, 800.0, 60).containsKey("scale"))
+    }
+
+    @Test fun windowFitWaitsForThisClientsWindowAndClearsWhenItChanges() {
+        val fit = WindowFit()
+        val streamingOnAnotherDevice = Source.Window(1)
+        val pickedOnAndroid = Source.Window(2)
+
+        fit.observe(streamingOnAnotherDevice)
+        assertFalse(fit.canSendViewport)
+        assertNull(fit.viewportScale(1.0))
+
+        fit.select(pickedOnAndroid)
+        fit.observe(streamingOnAnotherDevice)
+        assertFalse(fit.canSendViewport)
+        fit.observe(pickedOnAndroid)
+        assertTrue(fit.canSendViewport)
+        assertEquals(1.0, fit.viewportScale(1.0))
+
+        fit.observe(streamingOnAnotherDevice)
+        fit.observe(pickedOnAndroid)
+        assertFalse(fit.canSendViewport)
+        assertNull(fit.viewportScale(1.0))
+        fit.select(pickedOnAndroid)
+        assertEquals(1.5, fit.viewportScale(1.5))
+        fit.observe(Source.Desktop)
+        assertTrue(fit.canSendViewport)
+        assertNull(fit.viewportScale(1.5))
+
+        fit.select(pickedOnAndroid)
+        fit.observe(streamingOnAnotherDevice)
+        fit.observe(pickedOnAndroid)
+        assertFalse(fit.canSendViewport)
+    }
+
+    @Test fun textFitZoomsLocallyOnlyWhenTheMacWindowIsTooLarge() {
+        val minimumWidth = WindowInfo(1, "", "", "", 500, 530)
+        assertEquals(1.875f, WindowFit.fallbackZoom(400.0, 800.0, minimumWidth, 1.5))
+        assertEquals(1f, WindowFit.fallbackZoom(400.0, 800.0, minimumWidth, null))
+        val resized = minimumWidth.copy(width = 267, height = 533)
+        assertEquals(1f, WindowFit.fallbackZoom(400.0, 800.0, resized, 1.5))
+    }
+
+    @Test fun settingChoiceUsesTheLatestHostValue() {
+        val choice = 15_000_000L
+        val opened = assertNotNull(HostSettings.parse(mapOf("settings" to mapOf("bitrate" to choice))))
+        val updated = assertNotNull(HostSettings.parse(mapOf("settings" to mapOf("bitrate" to 25_000_000L))))
+        assertFalse(opened.needsChange(VideoSetting.QUALITY, choice))
+        assertTrue(updated.needsChange(VideoSetting.QUALITY, choice))
+        assertFalse(updated.needsChange(VideoSetting.QUALITY, 25_000_000L))
+    }
+
     @Test fun macId() = assertEquals("6J5657TWXV835GZ8", MacId.make(fpMac))
 
     @Test fun pbkdf2AndProofs() {

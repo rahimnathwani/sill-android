@@ -33,6 +33,7 @@ import sill.protocol.Input
 import sill.protocol.Modifiers
 import sill.protocol.PointerAction
 import sill.protocol.ScrollPhase
+import sill.protocol.WindowFit
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -45,7 +46,7 @@ import kotlin.math.min
  * - One finger dragged: scroll (a trackpad-like gesture with its coast).
  * - Press and hold, then move: drag (select text, move a window). Hold and lift: right-click.
  * - Two fingers pinched or moved: zoom and pan the picture on this phone (nothing sent).
- * - The bar: Windows, Keyboard (with a key row for Esc, Tab, ⌘ ⌃ ⌥ ⇧ and arrows), Fit, Disconnect.
+ * - The bar: window switching, Mac text size and video settings, keyboard, local zoom reset, disconnect.
  */
 /** What a touch on the picture is doing. */
 private enum class Mode { NONE, PENDING, SCROLL, HELD, DRAG, TWO }
@@ -55,6 +56,8 @@ class StreamView(
     context: Context,
     private val send: (Map<String, Any?>) -> Unit,
     private val onWindows: () -> Unit,
+    private val onTextSize: () -> Unit,
+    private val onSettings: (View) -> Unit,
     private val onDisconnect: () -> Unit,
 ) : FrameLayout(context) {
 
@@ -62,16 +65,22 @@ class StreamView(
     private val touch = TouchLayer(context)
     private val keys = KeyCatcher(context)
     private val bar = LinearLayout(context)
+    private val barScroll = HorizontalScrollView(context)
     private val keyRow = LinearLayout(context)
     private val keyRowScroll = HorizontalScrollView(context)
     private val status = TextView(context)
     private val fitButton: Button
+    private val textSizeButton: Button
+    private val settingsButton: Button
     private val main = Handler(Looper.getMainLooper())
 
     private var videoW = 16
     private var videoH = 10
     /** Local zoom: the picture's scale over the fitted size and its centre's offset, in px. */
-    private var zoom = 1f
+    private var manualZoom = 1f
+    private var textZoom = 1f
+    private var ignoreTextZoom = false
+    private val zoom: Float get() = if (ignoreTextZoom) manualZoom else max(manualZoom, textZoom)
     private var panX = 0f
     private var panY = 0f
     private var keyboardShown = false
@@ -109,13 +118,23 @@ class StreamView(
         bar.background = pill(0xB0202020.toInt())
         bar.setPadding(dp(4), dp(2), dp(4), dp(2))
         barButton("Windows") { onWindows() }
+        textSizeButton = barButton("Aa") { onTextSize() }.apply {
+            contentDescription = "Text size"
+            tooltipText = "Fit the Mac window and adjust its text size"
+        }
+        settingsButton = barButton("⚙", onSettings).apply {
+            contentDescription = "Video settings"
+            tooltipText = "Video settings"
+        }
         drawButton = barButton("Draw") { drawMode = !drawMode; onDrawModeChange(drawMode) }
         drawButton.contentDescription = "Draw mode"
         barButton("Keyboard") { toggleKeyboard() }
         fitButton = barButton("Fit") { resetZoom() }
         fitButton.visibility = GONE
         barButton("✕") { onDisconnect() }
-        addView(bar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        barScroll.isHorizontalScrollBarEnabled = false
+        barScroll.addView(bar)
+        addView(barScroll, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
         keyRow.orientation = LinearLayout.HORIZONTAL
         keyRow.setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -146,7 +165,7 @@ class StreamView(
             keyboardShown = ime > 0
             if (wasShown && !keyboardShown) keyRowScroll.visibility = GONE
             if (keyboardShown) keyRowScroll.visibility = VISIBLE
-            (bar.layoutParams as LayoutParams).topMargin = sys.top + dp(4)
+            (barScroll.layoutParams as LayoutParams).topMargin = sys.top + dp(4)
             (keyRowScroll.layoutParams as LayoutParams).bottomMargin = ime
             bar.requestLayout(); keyRowScroll.requestLayout()
             requestLayout()
@@ -156,13 +175,20 @@ class StreamView(
 
     // --- Layout: the picture fits the room above the keyboard, then local zoom ---
 
+    fun updateStreamControls(canResizeWindow: Boolean, hasVideoSettings: Boolean) {
+        textSizeButton.isEnabled = canResizeWindow
+        textSizeButton.alpha = if (canResizeWindow) 1f else 0.45f
+        settingsButton.isEnabled = hasVideoSettings
+        settingsButton.alpha = if (hasVideoSettings) 1f else 0.45f
+    }
+
     fun setVideoSize(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         status.visibility = GONE
         if (w == videoW && h == videoH) return
         videoW = w; videoH = h
         surface.holder.setFixedSize(w, h)
-        resetZoom()
+        requestLayout()
     }
 
     fun showStatus(text: String?) {
@@ -216,9 +242,33 @@ class StreamView(
         if (zoom <= 1.001f) { panX = 0f; panY = 0f }
     }
 
+    fun updateTextZoom(factor: Float, reapply: Boolean) {
+        val previous = zoom
+        textZoom = factor
+        if (reapply) ignoreTextZoom = false
+        if (zoom != previous) refreshZoomLayout()
+    }
+
+    fun resetZoomForSource() {
+        textZoom = 1f
+        ignoreTextZoom = false
+        centerPicture()
+    }
+
     private fun resetZoom() {
-        zoom = 1f; panX = 0f; panY = 0f
-        fitButton.visibility = GONE
+        ignoreTextZoom = true
+        centerPicture()
+    }
+
+    private fun centerPicture() {
+        manualZoom = 1f
+        panX = 0f
+        panY = 0f
+        refreshZoomLayout()
+    }
+
+    private fun refreshZoomLayout() {
+        fitButton.visibility = if (zoom > 1.01f) VISIBLE else GONE
         requestLayout()
     }
 
@@ -526,15 +576,15 @@ class StreamView(
                     if (abs(s - twoStartSpan) > slop || hypot(cx - twoLastCx, cy - twoLastCy) > 2) twoMoved = true
                     if (twoMoved) {
                         val before = videoRect()
-                        val newZoom = (twoStartZoom * s / max(twoStartSpan, 1f)).coerceIn(1f, 5f)
+                        val newZoom = (twoStartZoom * s / max(twoStartSpan, 1f)).coerceIn(1f, WindowFit.MAX_ZOOM)
                         // Keep the point under the fingers' centre where it was.
                         val fx = (twoLastCx - before.left) / before.width(); val fy = (twoLastCy - before.top) / before.height()
-                        zoom = newZoom
+                        if (newZoom < textZoom - 0.01f) ignoreTextZoom = true
+                        manualZoom = newZoom
                         val after = videoRect()
                         panX += (cx - (after.left + fx * after.width()))
                         panY += (cy - (after.top + fy * after.height()))
-                        fitButton.visibility = if (zoom > 1.01f) VISIBLE else GONE
-                        this@StreamView.requestLayout()
+                        refreshZoomLayout()
                     }
                     twoLastCx = cx; twoLastCy = cy
                 }
@@ -653,7 +703,7 @@ class StreamView(
 
     // --- Bar and key row ---
 
-    private fun barButton(label: String, action: () -> Unit): Button {
+    private fun barButton(label: String, action: (View) -> Unit): Button {
         val b = Button(context)
         b.text = label
         b.isAllCaps = false
@@ -663,7 +713,7 @@ class StreamView(
         b.minWidth = dp(44); b.minimumWidth = dp(44)
         b.minHeight = dp(36); b.minimumHeight = dp(36)
         b.setPadding(dp(10), 0, dp(10), 0)
-        b.setOnClickListener { action() }
+        b.setOnClickListener { action(it) }
         bar.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)))
         return b
     }
